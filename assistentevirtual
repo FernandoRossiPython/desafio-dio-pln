@@ -1,0 +1,206 @@
+"""
+Assistente Virtual em Python (PT‑BR) — com Hotword Sempre Ativa
+---------------------------------------------------------------
+Agora o assistente fica **ouvindo continuamente** o microfone. Assim que a hotword
+("ok assistente" ou "olá assistente") é detectada, ele ativa o modo comando.
+
+Dependências:
+    pip install pyttsx3 SpeechRecognition pyaudio wikipedia requests
+"""
+
+import re
+import sys
+import time
+import webbrowser
+import threading
+from dataclasses import dataclass
+
+# ====== TTS (Texto -> Fala) ======
+try:
+    import pyttsx3
+except ImportError:
+    pyttsx3 = None
+
+# ====== STT (Fala -> Texto) ======
+import speech_recognition as sr
+
+# ====== Wikipedia ======
+import wikipedia
+
+
+@dataclass
+class Config:
+    lingua: str = "pt-BR"
+    wikipedia_lang: str = "pt"
+    hotwords: tuple = ("ok assistente", "olá assistente", "ola assistente")
+    tempo_escuta_comando: int = 7
+
+
+class Fala:
+    def __init__(self):
+        self.engine = None
+        if pyttsx3 is not None:
+            try:
+                self.engine = pyttsx3.init()
+                for v in self.engine.getProperty('voices'):
+                    nome = (v.name or "").lower()
+                    idioma = ",".join(getattr(v, 'languages', []) or [])
+                    if any(tag in idioma.lower() for tag in ["pt", "pt_br", "pt-br"]) or "portugu" in nome:
+                        self.engine.setProperty('voice', v.id)
+                        break
+                self.engine.setProperty('rate', 180)
+                self.engine.setProperty('volume', 1.0)
+            except Exception as e:
+                print(f"[WARN] Falha ao iniciar TTS: {e}")
+                self.engine = None
+
+    def dizer(self, texto: str):
+        print(f"Assistente: {texto}")
+        if self.engine is None:
+            return
+        try:
+            self.engine.say(texto)
+            self.engine.runAndWait()
+        except Exception as e:
+            print(f"[WARN] Falha ao falar: {e}")
+
+
+class Ouvinte:
+    def __init__(self, lingua: str = "pt-BR"):
+        self.rec = sr.Recognizer()
+        self.lingua = lingua
+
+    def ouvir(self, limite: int = None):
+        with sr.Microphone() as source:
+            try:
+                self.rec.adjust_for_ambient_noise(source, duration=0.5)
+            except Exception:
+                pass
+            audio = self.rec.listen(source, phrase_time_limit=limite)
+        try:
+            return self.rec.recognize_google(audio, language=self.lingua).lower()
+        except sr.UnknownValueError:
+            return ""
+        except Exception as e:
+            print(f"[STT] Erro: {e}")
+            return ""
+
+
+class NLP:
+    RE_WIKI = re.compile(r"wikipedia|wiki")
+    RE_GOOGLE = re.compile(r"pesquisar|buscar|procurar")
+    RE_YOUTUBE = re.compile(r"youtube")
+    RE_FARMACIA = re.compile(r"farm(a|á)cia|drogaria")
+    RE_SAIR = re.compile(r"sair|encerrar|fechar|tchau")
+
+    @staticmethod
+    def interpretar(frase: str):
+        f = frase.strip().lower()
+        if not f:
+            return {"intencao": "vazio"}
+        if NLP.RE_SAIR.search(f):
+            return {"intencao": "sair"}
+        if NLP.RE_FARMACIA.search(f):
+            return {"intencao": "farmacia"}
+        if NLP.RE_YOUTUBE.search(f):
+            return {"intencao": "youtube", "query": f.replace("youtube", "").strip()}
+        if NLP.RE_WIKI.search(f):
+            termo = f.replace("wikipedia", "").replace("wiki", "").strip()
+            return {"intencao": "wikipedia", "termo": termo}
+        if NLP.RE_GOOGLE.search(f):
+            termo = f.replace("pesquisar", "").replace("buscar", "").replace("procurar", "").strip()
+            return {"intencao": "google", "termo": termo}
+        return {"intencao": "desconhecido", "texto": f}
+
+
+class Acoes:
+    def __init__(self, falante: Fala, cfg: Config):
+        self.falar = falante.dizer
+        wikipedia.set_lang(cfg.wikipedia_lang)
+
+    def wikipedia_buscar(self, termo: str):
+        if not termo:
+            self.falar("Qual termo você quer pesquisar na Wikipédia?")
+            return
+        try:
+            resumo = wikipedia.summary(termo, sentences=2)
+            self.falar(f"Segundo a Wikipédia: {resumo}")
+            webbrowser.open(f"https://pt.wikipedia.org/wiki/{termo}")
+        except Exception:
+            self.falar("Não encontrei resultados exatos, abrindo pesquisa.")
+            webbrowser.open(f"https://pt.wikipedia.org/wiki/Especial:Pesquisar?search={termo}")
+
+    def abrir_youtube(self, query: str = ""):
+        if query:
+            self.falar(f"Abrindo YouTube com busca por {query}")
+            webbrowser.open(f"https://www.youtube.com/results?search_query={query}")
+        else:
+            self.falar("Abrindo YouTube")
+            webbrowser.open("https://www.youtube.com/")
+
+    def abrir_google(self, termo: str):
+        if termo:
+            self.falar(f"Pesquisando por {termo} no Google")
+            webbrowser.open(f"https://www.google.com/search?q={termo}")
+        else:
+            self.falar("O que você deseja pesquisar?")
+
+    def abrir_farmacias_perto(self):
+        self.falar("Mostrando farmácias próximas no Google Maps")
+        webbrowser.open("https://www.google.com/maps/search/farmácia+perto+de+mim")
+
+
+class Assistente:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.fala = Fala()
+        self.ouvinte = Ouvinte(cfg.lingua)
+        self.nlp = NLP()
+        self.acoes = Acoes(self.fala, cfg)
+        self.ativo = True
+
+    def _tem_hotword(self, texto: str) -> bool:
+        return any(h in texto for h in self.cfg.hotwords)
+
+    def ativar(self):
+        self.fala.dizer("Assistente iniciado. Diga 'ok assistente' para começar.")
+        while self.ativo:
+            try:
+                frase = self.ouvinte.ouvir(limite=3)
+                if not frase:
+                    continue
+                print(f"[Ouvi]: {frase}")
+                if self._tem_hotword(frase):
+                    self.fala.dizer("Estou ouvindo. Qual o comando?")
+                    comando = self.ouvinte.ouvir(limite=self.cfg.tempo_escuta_comando)
+                    if not comando:
+                        self.fala.dizer("Não entendi, pode repetir?")
+                        continue
+                    print(f"[Comando]: {comando}")
+                    intent = self.nlp.interpretar(comando)
+                    acao = intent.get("intencao")
+
+                    if acao == "sair":
+                        self.fala.dizer("Até mais!")
+                        self.ativo = False
+                    elif acao == "farmacia":
+                        self.acoes.abrir_farmacias_perto()
+                    elif acao == "youtube":
+                        self.acoes.abrir_youtube(intent.get("query", ""))
+                    elif acao == "wikipedia":
+                        self.acoes.wikipedia_buscar(intent.get("termo", ""))
+                    elif acao == "google":
+                        self.acoes.abrir_google(intent.get("termo", ""))
+                    elif acao == "vazio":
+                        self.fala.dizer("Não captei nada, pode repetir?")
+                    else:
+                        self.fala.dizer("Não reconheci o comando. Tente: 'pesquisar wikipedia ...', 'abrir youtube', 'farmácia mais próxima'.")
+            except KeyboardInterrupt:
+                self.fala.dizer("Encerrando. Até mais!")
+                break
+
+
+if __name__ == "__main__":
+    cfg = Config()
+    assistente = Assistente(cfg)
+    assistente.ativar()
